@@ -1,0 +1,22 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# Local SQLite backend (src/lakehouse/connection.py) — WAL mode also
+# produces -wal/-shm sidecar files alongside the main db file.
+lakehouse/*.db
+lakehouse/*.db-wal
+lakehouse/*.db-shm
+lakehouse/*.db-journal
+
+# Editor/OS cruft
+.vscode/
+.idea/
+.DS_Store

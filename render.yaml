@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: vive-reconciliation
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: RECONCILIATION_API_KEY
+        sync: false
+      - key: AZURE_SQL_SERVER
+        sync: false
+      - key: AZURE_SQL_DATABASE
+        sync: false
+      - key: AZURE_SQL_USERNAME
+        sync: false
+      - key: AZURE_SQL_PASSWORD
+        sync: false
+      - key: AZURE_BLOB_CONNECTION_STRING
+        sync: false
+      - key: AZURE_CLAUDE_API_KEY
+        sync: false
+      - key: AZURE_CLAUDE_ENDPOINT
+        sync: false
+      - key: AZURE_CLAUDE_SONNET_DEPLOYMENT
+        sync: false

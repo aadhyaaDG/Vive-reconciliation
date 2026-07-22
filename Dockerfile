@@ -3,7 +3,13 @@
 # driver has to be installed at the OS level via apt. Switching to a Docker
 # deploy gives us that control.
 
-FROM python:3.14-slim
+FROM python:3.12-slim-bookworm
+# Pinned to Debian 12 (bookworm) specifically, not just "slim" — the
+# unpinned python:3.14-slim tag resolved to Debian 13 (trixie), which
+# doesn't match the debian/12 package list fetched below, and that
+# mismatch is what caused apt-get to choke on a malformed sources entry.
+# Nothing in this project needs Python 3.14 specifically; 3.12 is a safe,
+# well-supported pin for compatibility with Microsoft's ODBC packages.
 
 # Install the Microsoft ODBC Driver 18 for SQL Server.
 # Reference: https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/installing-the-microsoft-odbc-driver-for-sql-server

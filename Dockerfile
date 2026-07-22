@@ -1,37 +1,45 @@
 # Render's native Python runtime only runs `pip install`, which can't install
-# the actual native ODBC driver pyodbc needs to talk to Azure SQL — that
-# driver has to be installed at the OS level via apt. Switching to a Docker
-# deploy gives us that control.
+# the actual native ODBC driver pyodbc needs to talk to Azure SQL.
+# The ODBC driver must be installed at the OS level, so we use Docker.
 
 FROM python:3.12-slim-bookworm
-# Pinned to Debian 12 (bookworm) specifically, not just "slim" — the
-# unpinned python:3.14-slim tag resolved to Debian 13 (trixie), which
-# doesn't match the debian/12 package list fetched below, and that
-# mismatch is what caused apt-get to choke on a malformed sources entry.
-# Nothing in this project needs Python 3.14 specifically; 3.12 is a safe,
-# well-supported pin for compatibility with Microsoft's ODBC packages.
 
-# Install the Microsoft ODBC Driver 18 for SQL Server.
-# Reference: https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/installing-the-microsoft-odbc-driver-for-sql-server
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl gnupg2 apt-transport-https ca-certificates \
-    && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc \
-        | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg \
-    && echo "deb [arch=amd64,signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/debian/12/prod bookworm main" \
-        > /etc/apt/sources.list.d/mssql-release.list \
+# Pinned to Debian 12 (bookworm) for compatibility with Microsoft's
+# Debian 12 ODBC packages.
+
+# Install Microsoft ODBC Driver 18 for SQL Server.
+#
+# Use Microsoft's repository configuration package instead of manually
+# importing the GPG key. This avoids GPG key/signature issues such as:
+# NO_PUBKEY EB3E94ADBE1229CF
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        ca-certificates \
+    && curl -sSL -o packages-microsoft-prod.deb \
+        https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb \
+    && dpkg -i packages-microsoft-prod.deb \
+    && rm packages-microsoft-prod.deb \
     && apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends \
-        msodbcsql18 unixodbc-dev \
-    && apt-get purge -y --auto-remove curl gnupg2 \
+        msodbcsql18 \
+        unixodbc-dev \
+    && apt-get purge -y --auto-remove curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
+# Install Python dependencies separately so Docker can cache this layer
+# when application code changes but requirements.txt does not.
 COPY requirements.txt .
+
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Copy application code.
 COPY . .
 
-# Render sets $PORT dynamically; default to 8000 for local Docker runs.
+# Render sets $PORT dynamically.
+# 8000 is used as the fallback for local Docker runs.
 EXPOSE 8000
+
 CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

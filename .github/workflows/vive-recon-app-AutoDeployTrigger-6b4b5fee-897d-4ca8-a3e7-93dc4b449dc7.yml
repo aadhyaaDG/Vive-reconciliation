@@ -1,0 +1,45 @@
+name: Trigger auto deployment for vive-recon-app
+
+# When this action will be executed
+on:
+  # Automatically trigger it when detected changes in repo
+  push:
+    branches: 
+      [ main ]
+    paths:
+    - '**'
+    - '.github/workflows/vive-recon-app-AutoDeployTrigger-6b4b5fee-897d-4ca8-a3e7-93dc4b449dc7.yml'
+
+  # Allow manual trigger 
+  workflow_dispatch:
+      
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout to the branch
+        uses: actions/checkout@v2
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.VIVERECONAPP_AZURE_CREDENTIALS }}
+
+      - name: Build and push container image to registry
+        uses: azure/container-apps-deploy-action@v2
+        with:
+          appSourcePath: ${{ github.workspace }}
+          _dockerfilePathKey_: _dockerfilePath_
+          _targetLabelKey_: _targetLabel_
+          registryUrl: viverecon.azurecr.io
+          registryUsername: ${{ secrets.VIVERECONAPP_REGISTRY_USERNAME }}
+          registryPassword: ${{ secrets.VIVERECONAPP_REGISTRY_PASSWORD }}
+          containerAppName: vive-recon-app
+          resourceGroup: TFG-VPN
+          imageToBuild: viverecon.azurecr.io/vive-recon-app:${{ github.sha }}
+          
+            
+
+     
+

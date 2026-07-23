@@ -20,3 +20,5 @@ lakehouse/*.db-journal
 .vscode/
 .idea/
 .DS_Store
+
+commands.sh

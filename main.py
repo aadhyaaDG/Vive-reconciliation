@@ -9,7 +9,9 @@ can be moved to any location and still run on its own.
 
 Endpoints:
     GET  /health              liveness check, no auth
-    POST /extract              upload a PDF -> run_intake()
+    POST /extract              upload a PDF -> kicks off run_intake() in the
+                                background, returns a statement_id right away
+    GET  /extract/status/{id}  poll the background extraction job
     POST /generate-mock-erp    statement_id -> generate_mock_erp() + normalize
     POST /match                statement_id -> run_matching()
 
@@ -23,8 +25,9 @@ import os
 import shutil
 import sys
 import tempfile
+import uuid
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 # Every relative path in the copied pipeline code (config/..., lakehouse/...)
@@ -106,8 +109,32 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/extract")
+# In-memory job store for background /extract runs, keyed by statement_id.
+# This is a plain dict on the running process — it does not survive a
+# container restart or scale beyond a single instance. That's fine for the
+# current single-container demo deployment; if this ever needs to survive
+# restarts or run across multiple replicas, it'll need a real backing store
+# (e.g. a DB table) instead.
+_extract_jobs = {}
+
+
+def _run_extract_job(statement_id: str, tmp_dir: str, tmp_path: str, period: str):
+    try:
+        result = document_intake.run_intake(
+            pdf_path=tmp_path,
+            statement_id=statement_id,
+            statement_period=period,
+        )
+        _extract_jobs[statement_id] = {"status": "done", "result": result}
+    except Exception as e:
+        _extract_jobs[statement_id] = {"status": "error", "error": str(e)}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@app.post("/extract", status_code=202)
 def extract(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     statement_id: str = Form(default=None),
     period: str = Form(default=None),
@@ -115,22 +142,31 @@ def extract(
 ):
     _check_api_key(x_api_key)
 
+    if not statement_id:
+        statement_id = f"STMT-{uuid.uuid4().hex[:8].upper()}"
+
     tmp_dir = tempfile.mkdtemp(prefix="vive_extract_")
     tmp_path = os.path.join(tmp_dir, file.filename or "upload.pdf")
-    try:
-        with open(tmp_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+    with open(tmp_path, "wb") as f:
+        shutil.copyfileobj(file.file, f)
 
-        result = document_intake.run_intake(
-            pdf_path=tmp_path,
-            statement_id=statement_id,
-            statement_period=period,
-        )
-        return JSONResponse(content=result)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    _extract_jobs[statement_id] = {"status": "processing"}
+    background_tasks.add_task(_run_extract_job, statement_id, tmp_dir, tmp_path, period)
+
+    return {"statement_id": statement_id, "status": "processing"}
+
+
+@app.get("/extract/status/{statement_id}")
+def extract_status(
+    statement_id: str,
+    x_api_key: str = Header(default=None),
+):
+    _check_api_key(x_api_key)
+
+    job = _extract_jobs.get(statement_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"No extract job found for statement_id={statement_id!r}")
+    return job
 
 
 @app.post("/generate-mock-erp")

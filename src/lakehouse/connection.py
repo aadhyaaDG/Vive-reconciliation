@@ -177,6 +177,24 @@ def execute_sql(sql, params=None):
     return _run_with_retry(_run)
 
 
+def execute_batch(sql, params_list):
+    """Execute the same statement once per item in params_list, all on a
+    single connection with one commit at the end. execute_sql() opens a
+    fresh connection (full TCP+TLS+auth handshake) per call, which is fine
+    for a one-off write but far too costly in a per-row loop -- for a
+    several-hundred-row statement that turns one job into several hundred
+    Azure SQL connections. Retries the whole batch on a dropped connection,
+    same as execute_sql()/execute_query()."""
+    if not params_list:
+        return
+    def _run(conn):
+        stmt = _translate_for_azure(sql) if _using_azure_sql() else sql
+        for params in params_list:
+            conn.execute(stmt, params)
+        conn.commit()
+    return _run_with_retry(_run)
+
+
 def execute_query(sql, params=None):
     """Execute a SELECT and return all rows as list of dicts. Retries on a
     dropped Azure SQL connection — see _run_with_retry."""

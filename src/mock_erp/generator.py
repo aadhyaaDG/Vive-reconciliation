@@ -21,7 +21,7 @@ import random
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from src.lakehouse.connection import execute_sql, execute_query
+from src.lakehouse.connection import execute_sql, execute_query, execute_batch
 
 
 def load_scenario_config(config_path: str = "config/mock_erp/scenario_config.json") -> dict:
@@ -181,17 +181,18 @@ def generate_mock_erp(statement_id: str, config_path: str = "config/mock_erp/sce
             erp_rows_to_write.append(erp_row)
             counts["duplicate"] += 1
 
-    # Write all ERP Bronze rows
-    for erp_row in erp_rows_to_write:
-        execute_sql(
-            """
-            INSERT INTO bronze_internal_erp_raw (
-                vendor_id, source, statement_id, statement_period,
-                ingestion_timestamp, raw_invoice_number, raw_invoice_date,
-                raw_posting_date, raw_amount, raw_outstanding_amount,
-                raw_ro_number, raw_po_number, raw_shop, raw_status, erp_version
-            ) VALUES (?, 'MOCK_ERP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+    # Write all ERP Bronze rows in a single batch (one connection, one
+    # commit) instead of opening a fresh Azure SQL connection per row.
+    execute_batch(
+        """
+        INSERT INTO bronze_internal_erp_raw (
+            vendor_id, source, statement_id, statement_period,
+            ingestion_timestamp, raw_invoice_number, raw_invoice_date,
+            raw_posting_date, raw_amount, raw_outstanding_amount,
+            raw_ro_number, raw_po_number, raw_shop, raw_status, erp_version
+        ) VALUES (?, 'MOCK_ERP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
             [
                 erp_row["vendor_id"],
                 erp_row["statement_id"],
@@ -208,8 +209,10 @@ def generate_mock_erp(statement_id: str, config_path: str = "config/mock_erp/sce
                 erp_row["raw_status"],
                 erp_row["erp_version"],
             ]
-        )
-        counts["erp_rows_written"] += 1
+            for erp_row in erp_rows_to_write
+        ]
+    )
+    counts["erp_rows_written"] = len(erp_rows_to_write)
 
     return counts
 
@@ -236,15 +239,15 @@ def normalize_erp_to_silver(statement_id: str):
     )
 
     now = datetime.now(timezone.utc).isoformat()
-    count = 0
 
+    def safe_float(val):
+        try:
+            return float(val) if val is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    params_list = []
     for row in erp_rows:
-        def safe_float(val):
-            try:
-                return float(val) if val is not None else None
-            except (TypeError, ValueError):
-                return None
-
         outstanding = safe_float(row.get("raw_outstanding_amount"))
         amount = safe_float(row.get("raw_amount")) or outstanding
         invoice_number = row.get("raw_invoice_number")
@@ -254,46 +257,49 @@ def normalize_erp_to_silver(statement_id: str):
             f"INTERNAL_ERP|{statement_id}|{invoice_number}|{outstanding}|{row.get('erp_version', 1)}".encode()
         ).hexdigest()
 
-        execute_sql(
-            """
-            INSERT OR REPLACE INTO silver_reconciliation_standard (
-                record_id, record_source, document_type, statement_id,
-                statement_date, vendor_id, vendor_name, shop,
-                invoice_number, invoice_number_normalized, invoice_date,
-                ro_number, po_number, work_order_number,
-                amount, credit, outstanding_amount, due_date,
-                posting_date, status, description, currency,
-                statement_period, source_file, ingestion_timestamp
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                record_id,
-                "INTERNAL_ERP",
-                "MOCK_ERP_EXTRACT",
-                statement_id,
-                row.get("statement_period"),
-                row.get("vendor_id"),
-                None,  # vendor_name not stored in ERP Bronze
-                row.get("raw_shop"),
-                invoice_number,
-                invoice_number_normalized,
-                row.get("raw_invoice_date"),
-                row.get("raw_ro_number"),
-                row.get("raw_po_number"),
-                None,  # work_order_number
-                amount,
-                None,  # credit
-                outstanding,
-                None,  # due_date
-                row.get("raw_posting_date"),
-                row.get("raw_status"),
-                None,  # description
-                None,  # currency
-                row.get("statement_period"),
-                "MOCK_ERP",
-                now,
-            ]
-        )
-        count += 1
+        params_list.append([
+            record_id,
+            "INTERNAL_ERP",
+            "MOCK_ERP_EXTRACT",
+            statement_id,
+            row.get("statement_period"),
+            row.get("vendor_id"),
+            None,  # vendor_name not stored in ERP Bronze
+            row.get("raw_shop"),
+            invoice_number,
+            invoice_number_normalized,
+            row.get("raw_invoice_date"),
+            row.get("raw_ro_number"),
+            row.get("raw_po_number"),
+            None,  # work_order_number
+            amount,
+            None,  # credit
+            outstanding,
+            None,  # due_date
+            row.get("raw_posting_date"),
+            row.get("raw_status"),
+            None,  # description
+            None,  # currency
+            row.get("statement_period"),
+            "MOCK_ERP",
+            now,
+        ])
 
-    return count
+    # Single batch write (one connection, one commit) instead of a fresh
+    # Azure SQL connection per row.
+    execute_batch(
+        """
+        INSERT OR REPLACE INTO silver_reconciliation_standard (
+            record_id, record_source, document_type, statement_id,
+            statement_date, vendor_id, vendor_name, shop,
+            invoice_number, invoice_number_normalized, invoice_date,
+            ro_number, po_number, work_order_number,
+            amount, credit, outstanding_amount, due_date,
+            posting_date, status, description, currency,
+            statement_period, source_file, ingestion_timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        params_list
+    )
+
+    return len(params_list)

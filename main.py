@@ -8,12 +8,20 @@ import anything from the original vive_reconciliation_project repo, so it
 can be moved to any location and still run on its own.
 
 Endpoints:
-    GET  /health              liveness check, no auth
-    POST /extract              upload a PDF -> kicks off run_intake() in the
-                                background, returns a statement_id right away
-    GET  /extract/status/{id}  poll the background extraction job
-    POST /generate-mock-erp    statement_id -> generate_mock_erp() + normalize
-    POST /match                statement_id -> run_matching()
+    GET  /health                          liveness check, no auth
+    POST /extract                         upload a PDF -> background run_intake()
+    GET  /extract/status/{id}             poll the background extraction job
+    POST /generate-mock-erp               statement_id -> background generate_mock_erp() + normalize
+    GET  /generate-mock-erp/status/{id}   poll the background mock-ERP job
+    POST /match                           statement_id -> background run_matching()
+    GET  /match/status/{id}               poll the background matching job
+
+/extract, /generate-mock-erp, and /match all return 202 immediately and do
+their real work in a BackgroundTasks job, polled via their /status/{id}
+sibling — Azure Container Apps' default Consumption ingress cuts a request
+off at 240 seconds, and a large statement can take longer than that to
+extract, seed, or match. See _start_job()/_job_status() below for the shared
+plumbing.
 
 All pipeline logic lives in notebooks/ and src/ exactly as it does in the
 original repo — this file only loads those entry points and exposes them
@@ -28,7 +36,6 @@ import tempfile
 import uuid
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
 
 # Every relative path in the copied pipeline code (config/..., lakehouse/...)
 # is resolved against the process's current working directory, not against
@@ -109,25 +116,60 @@ def health():
     return {"status": "ok"}
 
 
-# In-memory job store for background /extract runs, keyed by statement_id.
-# This is a plain dict on the running process — it does not survive a
-# container restart or scale beyond a single instance. That's fine for the
-# current single-container demo deployment; if this ever needs to survive
-# restarts or run across multiple replicas, it'll need a real backing store
-# (e.g. a DB table) instead.
-_extract_jobs = {}
+# Shared in-memory job store for all three background operations
+# (extract / generate-mock-erp / match), keyed by "{operation}:{statement_id}"
+# so running more than one operation against the same statement_id doesn't
+# clobber another operation's status. This is a plain dict on the running
+# process — it does not survive a container restart or scale beyond a single
+# instance. That's fine for the current single-container demo deployment; if
+# this ever needs to survive restarts or run across multiple replicas, it'll
+# need a real backing store (e.g. a DB table) instead.
+_jobs = {}
 
 
-def _run_extract_job(statement_id: str, tmp_dir: str, tmp_path: str, period: str):
+def _job_key(operation: str, statement_id: str) -> str:
+    return f"{operation}:{statement_id}"
+
+
+def _run_job(operation: str, statement_id: str, fn, *args, **kwargs):
+    """Runs fn in the background and records its outcome in the job store.
+    fn is expected to return the plain result dict / raise on failure; any
+    operation-specific cleanup (e.g. deleting a temp dir) is fn's own
+    responsibility, since that varies per operation."""
+    key = _job_key(operation, statement_id)
     try:
-        result = document_intake.run_intake(
+        result = fn(*args, **kwargs)
+        _jobs[key] = {"status": "done", "result": result}
+    except Exception as e:
+        _jobs[key] = {"status": "error", "error": str(e)}
+
+
+def _start_job(background_tasks: BackgroundTasks, operation: str, statement_id: str, fn, *args, **kwargs):
+    """Records a "processing" job and schedules fn to run in the background.
+    Returns the immediate 202 response body shared by all three POST
+    endpoints."""
+    key = _job_key(operation, statement_id)
+    _jobs[key] = {"status": "processing"}
+    background_tasks.add_task(_run_job, operation, statement_id, fn, *args, **kwargs)
+    return {"statement_id": statement_id, "status": "processing"}
+
+
+def _job_status(operation: str, statement_id: str):
+    """Shared body for all three GET /{operation}/status/{id} endpoints."""
+    key = _job_key(operation, statement_id)
+    job = _jobs.get(key)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"No {operation} job found for statement_id={statement_id!r}")
+    return job
+
+
+def _run_extract(tmp_dir: str, tmp_path: str, statement_id: str, period: str):
+    try:
+        return document_intake.run_intake(
             pdf_path=tmp_path,
             statement_id=statement_id,
             statement_period=period,
         )
-        _extract_jobs[statement_id] = {"status": "done", "result": result}
-    except Exception as e:
-        _extract_jobs[statement_id] = {"status": "error", "error": str(e)}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -150,10 +192,7 @@ def extract(
     with open(tmp_path, "wb") as f:
         shutil.copyfileobj(file.file, f)
 
-    _extract_jobs[statement_id] = {"status": "processing"}
-    background_tasks.add_task(_run_extract_job, statement_id, tmp_dir, tmp_path, period)
-
-    return {"statement_id": statement_id, "status": "processing"}
+    return _start_job(background_tasks, "extract", statement_id, _run_extract, tmp_dir, tmp_path, statement_id, period)
 
 
 @app.get("/extract/status/{statement_id}")
@@ -162,41 +201,45 @@ def extract_status(
     x_api_key: str = Header(default=None),
 ):
     _check_api_key(x_api_key)
-
-    job = _extract_jobs.get(statement_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"No extract job found for statement_id={statement_id!r}")
-    return job
+    return _job_status("extract", statement_id)
 
 
-@app.post("/generate-mock-erp")
+@app.post("/generate-mock-erp", status_code=202)
 def generate_mock_erp_endpoint(
+    background_tasks: BackgroundTasks,
     statement_id: str = Form(...),
     x_api_key: str = Header(default=None),
 ):
     _check_api_key(x_api_key)
-
-    try:
-        result = mock_erp_notebook.run(statement_id)
-        return JSONResponse(content=result)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return _start_job(background_tasks, "generate-mock-erp", statement_id, mock_erp_notebook.run, statement_id)
 
 
-@app.post("/match")
+@app.get("/generate-mock-erp/status/{statement_id}")
+def generate_mock_erp_status(
+    statement_id: str,
+    x_api_key: str = Header(default=None),
+):
+    _check_api_key(x_api_key)
+    return _job_status("generate-mock-erp", statement_id)
+
+
+@app.post("/match", status_code=202)
 def match(
+    background_tasks: BackgroundTasks,
     statement_id: str = Form(...),
     x_api_key: str = Header(default=None),
 ):
     _check_api_key(x_api_key)
+    return _start_job(background_tasks, "match", statement_id, run_matching, statement_id)
 
-    try:
-        result = run_matching(statement_id=statement_id)
-        return JSONResponse(content=result)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/match/status/{statement_id}")
+def match_status(
+    statement_id: str,
+    x_api_key: str = Header(default=None),
+):
+    _check_api_key(x_api_key)
+    return _job_status("match", statement_id)
 
 
 if __name__ == "__main__":

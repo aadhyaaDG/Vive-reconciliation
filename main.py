@@ -15,6 +15,7 @@ Endpoints:
     GET  /generate-mock-erp/status/{id}   poll the background mock-ERP job
     POST /match                           statement_id -> background run_matching()
     GET  /match/status/{id}               poll the background matching job
+    GET  /match/exceptions/{id}           per-invoice gold_exceptions rows for a statement
 
 /extract, /generate-mock-erp, and /match all return 202 immediately and do
 their real work in a BackgroundTasks job, polled via their /status/{id}
@@ -67,7 +68,7 @@ document_intake = _load_module_from_path("document_intake", "notebooks/01_docume
 mock_erp_notebook = _load_module_from_path("generate_mock_erp", "notebooks/02_generate_mock_erp.py")
 
 from src.matching.engine import run_matching
-from src.lakehouse.connection import get_connection, _using_azure_sql
+from src.lakehouse.connection import get_connection, execute_query, _using_azure_sql
 from src.lakehouse.migrations import apply_pending_migrations
 
 
@@ -240,6 +241,24 @@ def match_status(
 ):
     _check_api_key(x_api_key)
     return _job_status("match", statement_id)
+
+
+@app.get("/match/exceptions/{statement_id}")
+def match_exceptions(
+    statement_id: str,
+    x_api_key: str = Header(default=None),
+):
+    """Plain synchronous read of the per-invoice exception rows run_matching()
+    already wrote to gold_exceptions — unlike /match itself, this is just a
+    SELECT and returns quickly regardless of statement size, so it doesn't
+    need the background-job/polling treatment. An empty list is a normal
+    result (the statement matched cleanly, or matching hasn't run yet), not
+    an error."""
+    _check_api_key(x_api_key)
+    return execute_query(
+        "SELECT * FROM gold_exceptions WHERE statement_id = ? ORDER BY date_raised",
+        [statement_id],
+    )
 
 
 if __name__ == "__main__":

@@ -4,8 +4,18 @@
   "default_erp_status": "POSTED",
   "posting_date_lag_days": {"min": 1, "max": 5},
   "controlled_exceptions": {
-    "missing_invoices": ["I11260519061", "I11260517844"],
-    "amount_mismatches": {"I11260525501": 515.1},
+    "missing_invoices": [
+      "I11260519061", "I11260517844",
+      "SIN12200241", "SIN12200135",
+      "R618184", "R346251",
+      "CM8923821", "8958759"
+    ],
+    "amount_mismatches": {
+      "I11260525501": 515.1,
+      "SIN12200646": 60.0,
+      "R310913": 800.0,
+      "CM8941124": 100.0
+    },
     "duplicate_invoices": [],
     "pending_posting": []
   }
